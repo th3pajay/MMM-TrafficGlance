@@ -3,7 +3,7 @@
 Real-time traffic for MagicMirror² with TomTom routing, historical sparklines and a live route map.
 
 ![MagicMirror](https://img.shields.io/badge/MagicMirror-v2.33.0-blue)
-![Version](https://img.shields.io/badge/Version-1.2.13-yellow)
+![Version](https://img.shields.io/badge/Version-1.2.14-yellow)
 ![License](https://img.shields.io/badge/License-MIT-lightgrey)
 ![Node](https://img.shields.io/badge/Node-%3E%3D22.5-green)
 
@@ -74,12 +74,14 @@ Only `apiKey` and `routes` are required. Configs from earlier versions (nested `
 
 **Refresh and quota**
 
+A route that fails to load keeps its last reading for one hour, marked "as of HH:MM", then shows "no data".
+
 | Option | Default | Description |
 |--------|---------|-------------|
 | `refreshMinutes` | `5` | Minimum interval; slows automatically to fit the quota |
-| `monthlyQuota` | `20000` | Your TomTom calls per month, `0` disables pacing. When exhausted, traffic tiles show until midnight UTC |
+| `monthlyQuota` | `20000` | Your TomTom calls per month, `0` disables pacing. When exhausted, traffic tiles show until midnight UTC. A short "too many requests" reply only delays polling (5, 15, then 60 minutes) |
 
-**Settings popup.** The hamburger button next to the strip scale edits these options and saves them back into `config.js` (`config.js.bak` is written first). Restart MagicMirror afterwards. If the module entry can't be parsed, nothing is edited.
+**Settings popup.** The hamburger button next to the strip scale edits these options and saves them back into `config.js` (`config.js.bak` is written first). Restart MagicMirror afterwards. If the module entry can't be parsed, or `advanced` overrides the option you changed, nothing is edited and the popup says why.
 
 </details>
 
@@ -115,7 +117,7 @@ Put these inside `advanced`, e.g. `advanced: { api: { travelMode: "truck" }, map
 
 Every poll is stored in `traffic.db` in the module folder. From it the module learns what is usual for each route per weekday and 15-minute slot: the median of the last 8 same weekdays. Once a slot has 3 weeks of samples, this own baseline drives the delta, the colours, the "usual" tick on the strip and the dashed "Usual" line in the sparkline. Until then TomTom's historic travel time is used.
 
-History is keyed on the route itself (origin, destination, travel mode, route type, avoid, traffic), so renaming a route keeps it and changing the route starts a fresh baseline. Raw polls are kept 7 days (or `lookbackHours`, if longer), baseline slots 8 weeks. Every TomTom request is counted for `monthlyQuota` pacing, failed ones included. Incident Details requests are counted in a separate table against `api.incidentMonthlyQuota`. Databases from earlier versions are migrated on first start.
+History is keyed on the route itself (origin, destination, travel mode, route type, avoid, traffic), so renaming a route keeps it and changing the route starts a fresh baseline. Raw polls are kept 7 days (or `lookbackHours`, if longer), baseline slots 8 weeks. Every TomTom request is counted for `monthlyQuota` pacing, failed ones included. Incident Details requests are counted in a separate table against `api.incidentMonthlyQuota`. With `incidentDetails` on, the real causes are stored too, so sparkline markers match the map. Databases from earlier versions are migrated on first start.
 
 </details>
 
@@ -125,6 +127,7 @@ History is keyed on the route itself (origin, destination, travel mode, route ty
 | Symptom | What to do |
 |---------|------------|
 | No data / retrying | Check API key and network, then `pm2 restart MagicMirror` |
+| `API key rejected` in logs | Check the key at TomTom. The module retries once an hour; reloading the page retries at once |
 | No map | Module narrower than 320 px, or `map: false` |
 | Sparklines empty | History builds over a few polls; the own "usual" takes 3 weeks per weekday slot |
 | `history disabled` in logs | `node:sqlite` unavailable: Node older than 22.5, or 22.5 to 22.10 without `--experimental-sqlite` |
@@ -135,4 +138,4 @@ Logs: `pm2 logs MagicMirror`
 
 ## License
 
-MIT. Credits: [MagicMirror²](https://magicmirror.builders/), [TomTom Traffic API](https://developer.tomtom.com/), [Leaflet](https://leafletjs.com/).
+MIT. Credits: [MagicMirror²](https://magicmirror.builders/), [TomTom Traffic API](https://developer.tomtom.com/), [Leaflet](https://leafletjs.com/) 1.9.4, included under its BSD 2-Clause licence (`leaflet.LICENSE`).

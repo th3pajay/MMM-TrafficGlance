@@ -28,11 +28,8 @@ function computePacedIntervalMs({
     return Math.min(maxIntervalMs, Math.max(configuredIntervalMs, minIntervalMs, cycleIntervalMs));
 }
 
-function resolvePacedIntervalMs(apiConfig, { routesCount, callsThisMonth, now, configuredIntervalMs }) {
-    const adaptive = apiConfig?.adaptivePacing !== false;
-    const quota = apiConfig?.monthlyQuota ?? 20000;
-    if (!adaptive || !quota || !routesCount) return null;
-    return computePacedIntervalMs({ quota, callsThisMonth, routesCount, now, configuredIntervalMs });
+function nextUtcMidnight(now) {
+    return (Math.floor(now / DAY_MS) + 1) * DAY_MS;
 }
 
-module.exports = { computePacedIntervalMs, resolvePacedIntervalMs, startOfUtcMonth, startOfNextUtcMonth, DAY_MS };
+module.exports = { computePacedIntervalMs, startOfUtcMonth, startOfNextUtcMonth, nextUtcMidnight, DAY_MS };

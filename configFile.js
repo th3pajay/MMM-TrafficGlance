@@ -9,38 +9,8 @@ const normalizer = require("./configNormalizer");
 
 const CONFIG_PATH = path.resolve(__dirname, "../../config/config.js");
 const UNPARSABLE = "Settings cannot be parsed, please check manually.";
-const INCIDENT_CATEGORIES = normalizer.INCIDENT_CATEGORIES;
+const { SCHEMA, INCIDENT_CATEGORIES } = normalizer;
 const LATLON_RE = /^-?\d{1,3}(\.\d+)?,-?\d{1,3}(\.\d+)?$/;
-const HERO_RE = /^([01]?\d|2[0-3]):[0-5]\d-([01]?\d|2[0-3]):[0-5]\d$/;
-
-const field = (p, section, label, type, extra = {}) => ({ path: p, section, label, type, ...extra });
-const opt = (value, label) => ({ value, label });
-
-const SCHEMA = [
-    field("refreshMinutes", "General", "Refresh interval (minutes)", "number", { min: 1, max: 1440 }),
-    field("monthlyQuota", "General", "Monthly API quota (0 = no pacing)", "number", { min: 0, max: 1000000, integer: true }),
-    field("width", "General", "Max width (px, 0 = no limit)", "number", { min: 0, max: 3000, integer: true }),
-    field("scale", "General", "Scale (1 = 100%)", "number", { min: 0.5, max: 3 }),
-
-    field("map", "Map", "Map", "choice", {
-        options: [opt("leaflet", "Leaflet (OpenStreetMap)"), opt("leaflet-fr", "Leaflet (OpenStreetMap France)"),
-            opt("leaflet-tomtom", "Leaflet (TomTom night)"), opt("svg", "SVG (vector)"), opt(false, "Off")]
-    }),
-    field("mapHeight", "Map", "Map height (px)", "number", { min: 60, max: 2000, integer: true }),
-
-    field("sparkline", "Display", "Sparkline", "choice", {
-        options: [opt(true, "Straight"), opt("curved", "Curved"), opt("stepped", "Stepped"), opt(false, "Off")]
-    }),
-    field("incidents", "Display", "Incidents (none = off)", "incidents", { options: INCIDENT_CATEGORIES }),
-    field("incidentDetails", "Display", "Accident and cause details (extra API calls)", "boolean"),
-    field("showDelta", "Display", "Show delta vs average", "boolean"),
-    field("showTrend", "Display", "Show trend arrow", "boolean"),
-    field("animations", "Display", "Animations", "boolean"),
-    field("warnAt", "Display", "Yellow when slower than usual by (%)", "number", { min: 0, max: 100 }),
-    field("criticalAt", "Display", "Red when slower than usual by (%)", "number", { min: 1, max: 400 }),
-
-    field("routes", "Routes", "Routes", "routes")
-];
 
 const FIELDS = new Map(SCHEMA.map(f => [f.path, f]));
 
@@ -237,9 +207,9 @@ const bad = f => ({ ok: false, error: `Invalid value for "${f.label}"` });
 
 function heroValue(v) {
     if (v === undefined || v === null || v === "") return null;
-    const list = (Array.isArray(v) ? v : String(v).split(",")).map(x => String(x).replace(/\s+/g, "")).filter(Boolean);
+    const list = normalizer.heroWindows(Array.isArray(v) ? v : String(v));
     if (!list.length) return null;
-    if (!list.every(x => HERO_RE.test(x))) return undefined;
+    if (!list.every(normalizer.parseWindow)) return undefined;
     return list.length === 1 ? list[0] : list;
 }
 
@@ -323,9 +293,12 @@ function save(configPath, changes) {
         if (p !== "routes" && current !== null && typeof current === "object") {
             return { ok: false, error: `"${FIELDS.get(p).label}" uses the legacy nested format, please edit config.js manually` };
         }
+        setPathObj(expected, p, v);
+        if (normalizer.isOverridden(expected, p)) {
+            return { ok: false, error: `"${FIELDS.get(p).label}" is overridden by the "advanced" block in config.js, please change it there` };
+        }
         next = setPath(next, p.split("."), v);
         if (next === null) return { ok: false, error: `Cannot update "${FIELDS.get(p).label}" safely, please edit manually` };
-        setPathObj(expected, p, v);
     }
     if (next === text) return { ok: true, changed: false };
 

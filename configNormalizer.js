@@ -1,11 +1,8 @@
 (function (root) {
     "use strict";
 
-    const INCIDENT_CATEGORIES = [
-        "ROAD_CLOSURE", "ACCIDENT", "LANE_CLOSED", "BROKEN_DOWN_VEHICLE", "DANGEROUS_CONDITIONS", "FLOODING",
-        "ICE", "FOG", "RAIN", "WIND", "JAM", "ROAD_WORK", "OTHER"
-    ];
-    const INCIDENT_SEVERITY = Object.fromEntries(INCIDENT_CATEGORIES.map((c, i) => [c, INCIDENT_CATEGORIES.length - 1 - i]));
+    const isNode = typeof window === "undefined" && typeof module !== "undefined";
+    const INCIDENT_CATEGORIES = (isNode ? require("./incidentCatalog") : root.IncidentCatalog).IDS;
     const MAP_PRESETS = {
         leaflet: { renderer: "leaflet", tileProvider: "osm" },
         "leaflet-fr": { renderer: "leaflet", tileProvider: "osmfr" },
@@ -14,6 +11,7 @@
     };
     const LINE_STYLES = ["curved", "stepped"];
     const PX_RE = /^(\d+(?:\.\d+)?)px$/;
+    const WINDOW_RE = /^([01]?\d|2[0-3]):([0-5]\d)-([01]?\d|2[0-3]):([0-5]\d)$/;
 
     const defaults = () => ({
         apiKey: undefined,
@@ -68,32 +66,85 @@
         cfg.sparkline.showIncidents = on;
     }
 
+    function px(v, fallback) {
+        const m = typeof v === "string" ? PX_RE.exec(v) : null;
+        return m ? Math.round(Number(m[1])) : fallback;
+    }
+
+    function setMap(cfg, value) {
+        cfg.display.showMap = value !== false;
+        if (value !== false) Object.assign(cfg.map, MAP_PRESETS[value]);
+    }
+
+    function getMap(cfg) {
+        if (cfg.display.showMap === false) return false;
+        if (cfg.map.renderer === "svg") return "svg";
+        return { osmfr: "leaflet-fr", tomtom: "leaflet-tomtom" }[cfg.map.tileProvider] ?? "leaflet";
+    }
+
+    function setSparkline(cfg, value) {
+        cfg.sparkline.enabled = value !== false;
+        if (typeof value === "string") cfg.sparkline.lineStyle = value;
+    }
+
+    function getSparkline({ sparkline: s }) {
+        return s.enabled === false ? false : LINE_STYLES.includes(s.lineStyle) ? s.lineStyle : true;
+    }
+
+    function setQuota(cfg, value) {
+        cfg.api.adaptivePacing = value > 0;
+        if (value > 0) cfg.api.monthlyQuota = value;
+    }
+
+    function getIncidents({ api: a }) {
+        return a.incidents ? (Array.isArray(a.incidentCategories) && a.incidentCategories.length ? a.incidentCategories : true) : false;
+    }
+
+    const isBool = v => typeof v === "boolean";
+    const isPositive = v => isNum(v) && v > 0;
+    const opt = (value, label) => ({ value, label });
+    const setting = (path, section, label, field, accepts, write, read) => ({ field: { path, section, label, ...field }, path, accepts, write, read });
+    const number = (min, max, integer) => ({ type: "number", min, max, ...(integer && { integer }) });
+    const boolean = { type: "boolean" };
+
+    const SETTINGS = [
+        setting("refreshMinutes", "General", "Refresh interval (minutes)", number(1, 1440), isPositive,
+            (c, v) => { c.updateInterval = Math.round(v * 60000); }, c => Math.round((c.updateInterval / 60000) * 100) / 100),
+        setting("monthlyQuota", "General", "Monthly API quota (0 = no pacing)", number(0, 1000000, true), isNum,
+            setQuota, c => c.api.adaptivePacing === false ? 0 : c.api.monthlyQuota),
+        setting("width", "General", "Max width (px, 0 = no limit)", number(0, 3000, true), isNum,
+            (c, v) => { c.maxWidth = v > 0 ? v + "px" : null; }, c => px(c.maxWidth, 0)),
+        setting("scale", "General", "Scale (1 = 100%)", number(0.5, 3), isPositive,
+            (c, v) => { c.scale = Math.min(3, Math.max(0.5, v)); }, c => c.scale),
+        setting("map", "Map", "Map", {
+            type: "choice",
+            options: [opt("leaflet", "Leaflet (OpenStreetMap)"), opt("leaflet-fr", "Leaflet (OpenStreetMap France)"),
+                opt("leaflet-tomtom", "Leaflet (TomTom night)"), opt("svg", "SVG (vector)"), opt(false, "Off")]
+        }, v => v === false || (typeof v === "string" && Object.hasOwn(MAP_PRESETS, v)), setMap, getMap),
+        setting("mapHeight", "Map", "Map height (px)", number(60, 2000, true), isPositive,
+            (c, v) => { c.map.height = v + "px"; }, c => px(c.map.height, 312)),
+        setting("sparkline", "Display", "Sparkline", {
+            type: "choice", options: [opt(true, "Straight"), opt("curved", "Curved"), opt("stepped", "Stepped"), opt(false, "Off")]
+        }, v => isBool(v) || v === "linear" || LINE_STYLES.includes(v), setSparkline, getSparkline),
+        setting("incidents", "Display", "Incidents (none = off)", { type: "incidents", options: INCIDENT_CATEGORIES },
+            v => isBool(v) || Array.isArray(v), setIncidents, getIncidents),
+        setting("incidentDetails", "Display", "Accident and cause details (extra API calls)", boolean, isBool,
+            (c, v) => { c.api.incidentDetails = v; }, c => c.api.incidentDetails === true),
+        setting("showDelta", "Display", "Show delta vs average", boolean, isBool,
+            (c, v) => { c.display.showDelta = v; }, c => c.display.showDelta !== false),
+        setting("showTrend", "Display", "Show trend arrow", boolean, isBool,
+            (c, v) => { c.display.showTrend = v; }, c => c.display.showTrend !== false),
+        setting("animations", "Display", "Animations", boolean, isBool,
+            (c, v) => { c.display.animations = v; }, c => c.display.animations !== false),
+        setting("warnAt", "Display", "Yellow when slower than usual by (%)", number(0, 100), isNum,
+            (c, v) => { c.thresholds.warning = v; }, c => c.thresholds.warning),
+        setting("criticalAt", "Display", "Red when slower than usual by (%)", number(1, 400), isNum,
+            (c, v) => { c.thresholds.critical = 1 + v / 100; }, c => Math.round((c.thresholds.critical - 1) * 100))
+    ];
+    const SCHEMA = [...SETTINGS.map(s => s.field), { path: "routes", section: "Routes", label: "Routes", type: "routes" }];
+
     function applySimple(cfg, raw) {
-        if (isNum(raw.refreshMinutes) && raw.refreshMinutes > 0) cfg.updateInterval = Math.round(raw.refreshMinutes * 60000);
-        if (isNum(raw.monthlyQuota)) {
-            cfg.api.adaptivePacing = raw.monthlyQuota > 0;
-            if (raw.monthlyQuota > 0) cfg.api.monthlyQuota = raw.monthlyQuota;
-        }
-        if (isNum(raw.width)) cfg.maxWidth = raw.width > 0 ? raw.width + "px" : null;
-        if (isNum(raw.scale) && raw.scale > 0) cfg.scale = Math.min(3, Math.max(0.5, raw.scale));
-        if (raw.map === false) cfg.display.showMap = false;
-        else if (typeof raw.map === "string" && MAP_PRESETS[raw.map]) {
-            cfg.display.showMap = true;
-            Object.assign(cfg.map, MAP_PRESETS[raw.map]);
-        }
-        if (isNum(raw.mapHeight) && raw.mapHeight > 0) cfg.map.height = raw.mapHeight + "px";
-        if (typeof raw.sparkline === "boolean") cfg.sparkline.enabled = raw.sparkline;
-        else if (raw.sparkline === "linear" || LINE_STYLES.includes(raw.sparkline)) {
-            cfg.sparkline.enabled = true;
-            cfg.sparkline.lineStyle = raw.sparkline;
-        }
-        if (typeof raw.incidents === "boolean" || Array.isArray(raw.incidents)) setIncidents(cfg, raw.incidents);
-        if (typeof raw.incidentDetails === "boolean") cfg.api.incidentDetails = raw.incidentDetails;
-        if (typeof raw.showDelta === "boolean") cfg.display.showDelta = raw.showDelta;
-        if (typeof raw.showTrend === "boolean") cfg.display.showTrend = raw.showTrend;
-        if (typeof raw.animations === "boolean") cfg.display.animations = raw.animations;
-        if (isNum(raw.warnAt)) cfg.thresholds.warning = raw.warnAt;
-        if (isNum(raw.criticalAt)) cfg.thresholds.critical = 1 + raw.criticalAt / 100;
+        for (const s of SETTINGS) if (s.accepts(raw[s.path])) s.write(cfg, raw[s.path]);
     }
 
     function normalize(raw) {
@@ -107,37 +158,26 @@
         return cfg;
     }
 
-    function px(v, fallback) {
-        const m = typeof v === "string" ? PX_RE.exec(v) : null;
-        return m ? Math.round(Number(m[1])) : fallback;
+    const toSimple = cfg => Object.fromEntries(SETTINGS.map(s => [s.path, s.read(cfg)]));
+
+    function isOverridden(raw, path) {
+        if (!isObj(raw.advanced)) return false;
+        const { advanced, ...plain } = raw;
+        const read = SETTINGS.find(s => s.path === path)?.read ?? (cfg => cfg[path]);
+        return JSON.stringify(read(normalize(raw))) !== JSON.stringify(read(normalize(plain)));
     }
 
-    function toSimple(cfg) {
-        const m = cfg.map, a = cfg.api, s = cfg.sparkline;
-        let map = "leaflet";
-        if (cfg.display.showMap === false) map = false;
-        else if (m.renderer === "svg") map = "svg";
-        else if (m.tileProvider === "osmfr") map = "leaflet-fr";
-        else if (m.tileProvider === "tomtom") map = "leaflet-tomtom";
-        return {
-            refreshMinutes: Math.round((cfg.updateInterval / 60000) * 100) / 100,
-            monthlyQuota: a.adaptivePacing === false ? 0 : a.monthlyQuota,
-            width: px(cfg.maxWidth, 0),
-            scale: cfg.scale,
-            map,
-            mapHeight: px(m.height, 312),
-            sparkline: s.enabled === false ? false : LINE_STYLES.includes(s.lineStyle) ? s.lineStyle : true,
-            incidents: a.incidents ? (Array.isArray(a.incidentCategories) && a.incidentCategories.length ? a.incidentCategories : true) : false,
-            incidentDetails: a.incidentDetails === true,
-            showDelta: cfg.display.showDelta !== false,
-            showTrend: cfg.display.showTrend !== false,
-            animations: cfg.display.animations !== false,
-            warnAt: cfg.thresholds.warning,
-            criticalAt: Math.round((cfg.thresholds.critical - 1) * 100)
-        };
+    function heroWindows(value) {
+        const list = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
+        return list.map(x => String(x).replace(/\s+/g, "")).filter(Boolean);
     }
 
-    const api = { normalize, toSimple, INCIDENT_CATEGORIES, INCIDENT_SEVERITY };
+    function parseWindow(text) {
+        const m = WINDOW_RE.exec(text);
+        return m ? { from: m[1] * 60 + +m[2], to: m[3] * 60 + +m[4] } : null;
+    }
+
+    const api = { normalize, toSimple, isOverridden, heroWindows, parseWindow, SCHEMA, INCIDENT_CATEGORIES };
     root.TrafficGlanceConfig = api;
-    if (typeof module !== "undefined" && module.exports) module.exports = api;
+    if (isNode) module.exports = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

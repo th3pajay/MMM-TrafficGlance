@@ -1,7 +1,7 @@
 "use strict";
 
 const { DatabaseSync } = require("node:sqlite");
-const { INCIDENT_SEVERITY } = require("./configNormalizer");
+const { severity } = require("./incidentCatalog");
 
 const SCHEMA_VERSION = 2;
 const DAY_SEC = 86400;
@@ -189,7 +189,7 @@ class TrafficStore {
                 const d = Math.abs(rows[i].ts - onset);
                 if (d < best) { best = d; nearest = i; }
             }
-            const rank = INCIDENT_SEVERITY[span.category] ?? 0;
+            const rank = severity(span.category);
             const existing = byPoint.get(nearest);
             if (!existing || rank > existing.rank) {
                 byPoint.set(nearest, { pointIndex: nearest, category: span.category, magnitude: span.magnitude, timestamp: span.first_seen, rank });
