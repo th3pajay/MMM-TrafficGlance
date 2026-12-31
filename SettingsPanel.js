@@ -1,5 +1,4 @@
 class SettingsPanel {
-    static UNPARSABLE = "Settings cannot be parsed, please check manually.";
     static RESTART = "Settings saved. Please restart the module (pm2 restart MagicMirror) to apply them.";
 
     constructor({ onLoad, onSave }) {
@@ -75,7 +74,7 @@ class SettingsPanel {
         this.status.textContent = "";
         if (!result?.ok) {
             this.saveBtn.hidden = true;
-            this.body.replaceChildren(SettingsPanel._el("div", "tg-settings-note error", SettingsPanel.UNPARSABLE));
+            this.body.replaceChildren(SettingsPanel._el("div", "tg-settings-note error", result?.error || "Settings unavailable"));
             return;
         }
         const sections = new Map();
@@ -147,7 +146,7 @@ class SettingsPanel {
             }
             case "number": {
                 const i = num(value);
-                return { node: i, read: () => Number(i.value) };
+                return { node: i, read: () => i.value === "" ? null : Number(i.value) };
             }
             case "incidents": {
                 const wrap = SettingsPanel._el("div", "tg-chips");

@@ -1,11 +1,8 @@
 "use strict";
 
-const { INCIDENT_SEVERITY } = require("./configNormalizer");
+const { severity, isGeneric, fromIcon } = require("./incidentCatalog");
+const { computePacedIntervalMs } = require("./quotaPacing");
 
-const CATEGORY_BY_ICON = {
-    1: "ACCIDENT", 2: "FOG", 3: "DANGEROUS_CONDITIONS", 4: "RAIN", 5: "ICE", 6: "JAM", 7: "LANE_CLOSED",
-    8: "ROAD_CLOSURE", 9: "ROAD_WORK", 10: "WIND", 11: "FLOODING", 14: "BROKEN_DOWN_VEHICLE"
-};
 const FIELDS = "{incidents{geometry{type,coordinates},properties{iconCategory,magnitudeOfDelay,delay,from,to,roadNumbers,events{description,code,iconCategory}}}}";
 const MAX_BOX_KM2 = 9000;
 const BOX_PAD_KM = 0.5;
@@ -14,8 +11,11 @@ const MIN_DELAY_SEC = 30;
 const MAX_EXTRA = 6;
 const MERGE_POSITION = 0.04;
 const MAX_SAMPLE = 40;
-const GENERIC = new Set(["JAM", "OTHER"]);
 const KM_PER_DEG = 111.32;
+const MIN_REFRESH_MS = 600000;
+const MAX_TTL_MS = 7200000;
+const REQUEST_GAP_MS = 300;
+const RATE_PAUSE_MS = 3600000;
 
 function cumulativeDistance(polyline) {
     const out = [0];
@@ -25,6 +25,12 @@ function cumulativeDistance(polyline) {
         out.push(out[i - 1] + Math.hypot(dx, b.latitude - a.latitude));
     }
     return out;
+}
+
+function positionAlong(polyline) {
+    const along = cumulativeDistance(polyline);
+    const total = along[along.length - 1];
+    return (a, b) => total > 0 ? ((along[a] ?? 0) + (along[b] ?? along[a] ?? 0)) / 2 / total : 0;
 }
 
 function boundsOf(points) {
@@ -87,7 +93,7 @@ function parse(json) {
         if (!coords.length) continue;
         const step = Math.max(1, Math.ceil(coords.length / MAX_SAMPLE));
         out.push({
-            category: CATEGORY_BY_ICON[p.iconCategory] ?? "OTHER",
+            category: fromIcon(p.iconCategory),
             magnitude: p.magnitudeOfDelay ?? 0,
             delaySeconds: p.delay ?? 0,
             description: p.events?.[0]?.description ?? null,
@@ -138,28 +144,26 @@ function indicesNear(polyline, grid, coords) {
 function enrich(polyline, incidents, details, allowed) {
     if (!polyline?.length || !details?.length) return incidents;
     const grid = pointGrid(polyline, boundsOf(polyline));
-    const along = cumulativeDistance(polyline);
-    const total = along[along.length - 1] || 0;
-    const positionOf = (a, b) => total > 0 ? ((along[a] ?? 0) + (along[b] ?? along[a] ?? 0)) / 2 / total : 0;
-    const rank = c => INCIDENT_SEVERITY[c] ?? 0;
     const near = [];
     for (const d of details) {
         const span = indicesNear(polyline, grid, d.coords);
         if (span) near.push({ ...d, span });
     }
+    if (!near.length) return incidents;
+    const positionOf = positionAlong(polyline);
 
     const used = new Set();
     const result = incidents.map(inc => {
         let best = null;
         near.forEach((d, k) => {
             if (d.span.max < inc.startPointIndex - 2 || d.span.min > inc.endPointIndex + 2) return;
-            if (GENERIC.has(d.category)) used.add(k);
+            if (isGeneric(d.category)) used.add(k);
             if (d.category === "OTHER") return;
-            if (!best || rank(d.category) > rank(best.d.category)) best = { d, k };
+            if (!best || severity(d.category) > severity(best.d.category)) best = { d, k };
         });
         if (!best) return inc;
         used.add(best.k);
-        const specific = !GENERIC.has(best.d.category) && (!allowed || allowed.includes(best.d.category));
+        const specific = !isGeneric(best.d.category) && (!allowed || allowed.includes(best.d.category));
         return {
             ...inc,
             category: specific ? best.d.category : inc.category,
@@ -169,7 +173,7 @@ function enrich(polyline, incidents, details, allowed) {
 
     const groups = [];
     near
-        .filter((d, k) => !used.has(k) && (!GENERIC.has(d.category) || d.delaySeconds > MIN_DELAY_SEC))
+        .filter((d, k) => !used.has(k) && (!isGeneric(d.category) || d.delaySeconds > MIN_DELAY_SEC))
         .filter(d => !allowed || allowed.includes(d.category))
         .sort((a, b) => a.span.min - b.span.min)
         .forEach(d => {
@@ -188,7 +192,7 @@ function enrich(polyline, incidents, details, allowed) {
             g.count++;
         });
     const extra = groups
-        .sort((a, b) => rank(b.category) - rank(a.category) || b.delaySeconds - a.delaySeconds)
+        .sort((a, b) => severity(b.category) - severity(a.category) || b.delaySeconds - a.delaySeconds)
         .slice(0, MAX_EXTRA)
         .map(d => {
             const start = d.span.min, end = Math.min(polyline.length - 1, Math.max(d.span.max, d.span.min + 1));
@@ -201,4 +205,66 @@ function enrich(polyline, incidents, details, allowed) {
     return result.concat(extra);
 }
 
-module.exports = { boxesFor, requestUrl, parse, enrich, cumulativeDistance, CATEGORY_BY_ICON, FIELDS };
+class IncidentFeed {
+    constructor({ fetchImpl, now, sleep }) {
+        Object.assign(this, { _fetch: fetchImpl, _now: now, _sleep: sleep });
+        this._items = null;
+        this._expiresAt = 0;
+        this._nextAt = 0;
+        this._limitedUntil = 0;
+    }
+
+    reset() {
+        this._items = null;
+        this._nextAt = this._limitedUntil;
+    }
+
+    async apply(routes, { apiKey, api }, store) {
+        if (!store || !apiKey || !routes.length || !api.incidents || !api.incidentDetails || !(api.incidentMonthlyQuota > 0)) return routes;
+        if (this._now() >= this._nextAt) {
+            await this._refresh(routes, apiKey, api, store).catch(e =>
+                console.warn("[MMM-TrafficGlance] incident details failed:", e.message));
+        }
+        if (!this._items || this._now() > this._expiresAt) return routes;
+        return routes.map(r => ({ ...r, incidents: enrich(r.polyline, r.incidents, this._items, api.incidentCategories) }));
+    }
+
+    async _refresh(routes, apiKey, api, store) {
+        const boxes = boxesFor(routes.map(r => r.polyline));
+        if (!boxes.length) return;
+        const items = await this._readBoxes(boxes, apiKey, api, store);
+        const now = this._now();
+        const paced = Math.round(computePacedIntervalMs({
+            quota: api.incidentMonthlyQuota, callsThisMonth: store.incidentCallsThisMonth(now), routesCount: boxes.length,
+            now, configuredIntervalMs: MIN_REFRESH_MS
+        }));
+        this._nextAt = Math.max(this._limitedUntil, now + paced);
+        if (!items) return;
+        this._items = items;
+        this._expiresAt = now + Math.min(MAX_TTL_MS, paced * 2);
+    }
+
+    async _readBoxes(boxes, apiKey, api, store) {
+        const items = [];
+        for (const [i, bbox] of boxes.entries()) {
+            if (store.incidentCallsThisMonth(this._now()) >= api.incidentMonthlyQuota) return null;
+            if (i > 0) await this._sleep(REQUEST_GAP_MS);
+            store.recordIncidentCall(Math.floor(this._now() / 1000));
+            try {
+                const res = await this._fetch(requestUrl(apiKey, bbox), { signal: AbortSignal.timeout(api.timeout ?? 10000) });
+                if (res.status === 429) {
+                    this._limitedUntil = this._now() + RATE_PAUSE_MS;
+                    throw new Error("rate limited");
+                }
+                if (!res.ok) throw new Error(res.statusText || String(res.status));
+                items.push(...parse(await res.json()));
+            } catch (e) {
+                console.warn("[MMM-TrafficGlance] incident details unavailable:", e.message);
+                return null;
+            }
+        }
+        return items;
+    }
+}
+
+module.exports = { IncidentFeed, boxesFor, requestUrl, parse, enrich, positionAlong, FIELDS };

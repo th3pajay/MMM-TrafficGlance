@@ -1,5 +1,4 @@
 class MapRenderer {
-    static IDLE_HOME_MS = 60000;
     static OSM_ATTRIBUTION = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
     static PROVIDERS = {
         osm: { url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', maxZoom: 19, className: 'tg-osm-dark', attribution: MapRenderer.OSM_ATTRIBUTION },
@@ -8,6 +7,8 @@ class MapRenderer {
     };
     static FLOW_URL = 'https://api.tomtom.com/traffic/map/4/tile/flow/relative0/{z}/{x}/{y}.png?key={key}';
     static FLOW_MAX_ZOOM = 19;
+    static DEFAULT_CENTER = [47.3, 19.1];
+    static DEFAULT_ZOOM = 10;
 
     static density(scale, dpr = globalThis.devicePixelRatio) {
         const s = scale > 0 && isFinite(scale) ? scale : 1;
@@ -34,6 +35,32 @@ class MapRenderer {
         return Math.max(1, Math.ceil(1 / (r * Math.SQRT1_2)));
     }
 
+    constructor(containerId, config) {
+        this.config = config;
+        this.map = L.map(containerId, {
+            zoomControl: false,
+            attributionControl: true,
+            dragging: true,
+            scrollWheelZoom: true,
+            touchZoom: false,
+            zoomSnap: 0.25,
+            fadeAnimation: config.display?.animations !== false
+        });
+        this._idle = new MapControls.IdleReturn(() => this._fitHome());
+        this._zoom = MapControls.zoomPill(delta => this.zoomBy(delta));
+        this.map.getContainer().appendChild(this._zoom.el);
+        this._updateZoom();
+        this.map.on("zoomend", () => this._updateZoom());
+        this.map.on("dragstart", () => this._idle.touch());
+        this.map.getContainer().addEventListener("wheel", () => this._idle.touch(), { passive: true });
+        this.routeLayer = L.layerGroup().addTo(this.map);
+        const { url, ...tileOptions } = MapRenderer.PROVIDERS[config.map?.tileProvider] ?? MapRenderer.PROVIDERS.osm;
+        this.tileLayer = this._tileLayer(url, tileOptions).addTo(this.map);
+        this.flowLayer = null;
+        if (config.map.showScale !== false)
+            L.control.scale({ position: 'bottomright', metric: true, imperial: false }).addTo(this.map);
+    }
+
     _tileLayer(url, { hiDpi, maxZoom, ...opts }) {
         const density = MapRenderer.density(this.config.scale);
         const { retina, ...grid } = MapRenderer.tileGrid(density, hiDpi, maxZoom);
@@ -56,199 +83,103 @@ class MapRenderer {
         return layer;
     }
 
-    constructor(containerId, config) {
-        this.config = config;
-        this._layers = new Map();
-        this.map = L.map(containerId, {
-            zoomControl: false,
-            attributionControl: true,
-            dragging: true,
-            scrollWheelZoom: true,
-            touchZoom: false,
-            zoomSnap: 0.25,
-            fadeAnimation: config.display?.animations !== false
-        });
-        this._buildZoom();
-        this.map.on("dragstart", () => this._touched());
-        this.map.getContainer().addEventListener("wheel", () => this._touched(), { passive: true });
-        this.routeLayer = L.layerGroup().addTo(this.map);
-        const { url, ...tileOptions } = MapRenderer.PROVIDERS[this.config.map?.tileProvider] ?? MapRenderer.PROVIDERS.osm;
-        this.tileLayer = this._tileLayer(url, tileOptions).addTo(this.map);
-        this.flowLayer = null;
-        if (this.config.map.showScale !== false)
-            L.control.scale({ position: 'bottomright', metric: true, imperial: false }).addTo(this.map);
-    }
-
-    setFlowOverlay(enabled) {
-        if (enabled && !this.flowLayer) {
-            this.flowLayer = this._tileLayer(MapRenderer.FLOW_URL, { hiDpi: true, maxZoom: MapRenderer.FLOW_MAX_ZOOM, opacity: 0.7 }).addTo(this.map);
-        } else if (!enabled && this.flowLayer) {
-            this.map.removeLayer(this.flowLayer);
+    setQuotaMode(on) {
+        if (!this.map) return;
+        if (!on) {
+            if (this.flowLayer) this.map.removeLayer(this.flowLayer);
             this.flowLayer = null;
+            return;
         }
+        if (this._homeZoom == null) {
+            this._homeZoom = this.config.map.zoom || MapRenderer.DEFAULT_ZOOM;
+            this.map.setView(this.config.map.center || MapRenderer.DEFAULT_CENTER, this._homeZoom);
+            this._updateZoom();
+        }
+        this.flowLayer ??= this._tileLayer(MapRenderer.FLOW_URL, { hiDpi: true, maxZoom: MapRenderer.FLOW_MAX_ZOOM, opacity: 0.7 }).addTo(this.map);
     }
 
     invalidateSize() {
         this.map?.invalidateSize();
     }
 
-    setView(center, zoom) {
-        if (!this.map) return;
-        this._homeZoom = zoom;
-        this.map.setView(center, zoom);
-        this._updateZoom();
-    }
-
-    static zoomPill(onStep) {
-        const el = document.createElement("div");
-        el.className = "tg-zoom-pill";
-        el.innerHTML = '<button type="button" data-z="-1" aria-label="Zoom out">\u2212</button>'
-            + '<span class="tg-zlevel"></span>'
-            + '<button type="button" data-z="1" aria-label="Zoom in">+</button>';
-        el.querySelectorAll("button").forEach(b => b.addEventListener("click", () => onStep(Number(b.dataset.z))));
-        ["pointerdown", "click", "dblclick", "wheel"].forEach(evt => el.addEventListener(evt, e => e.stopPropagation()));
-        const label = el.querySelector(".tg-zlevel");
-        return {
-            el,
-            set(ratio) {
-                const r = ratio > 0 && isFinite(ratio) ? ratio : 1;
-                const text = `${Number(r.toFixed(r < 10 ? 2 : 0))}\u00d7`;
-                if (label.textContent !== text) label.textContent = text;
-            }
-        };
-    }
-
-    _buildZoom() {
-        this._zoom = MapRenderer.zoomPill(delta => this.zoomBy(delta));
-        this.map.getContainer().appendChild(this._zoom.el);
-        this.map.on("zoomend", () => this._updateZoom());
-        this._updateZoom();
-    }
-
     _updateZoom() {
-        this._zoom?.set(this.getZoom());
-    }
-
-    getZoom() {
-        if (!this.map) return null;
-        return this._homeZoom == null ? 1 : 2 ** (this.map.getZoom() - this._homeZoom);
+        this._zoom?.set(this._homeZoom == null ? 1 : 2 ** (this.map.getZoom() - this._homeZoom));
     }
 
     zoomBy(delta) {
         if (!this.map) return;
-        this._touched();
+        this._idle.touch();
         this.map.setZoom(this.map.getZoom() + delta);
     }
 
-    _touched() {
-        this._lastTouch = Date.now();
-        clearTimeout(this._homeTimer);
-        this._homeTimer = setTimeout(() => this._fitHome(), MapRenderer.IDLE_HOME_MS);
+    destroy() {
+        this._idle.clear();
+        this._zoom?.el.remove();
+        this.map?.remove();
+        this._zoom = this.map = this.tileLayer = this.flowLayer = this.routeLayer = this._home = this._bounds = this._drawnData = null;
+    }
+
+    draw(trafficData, { heroId, paddingTopLeft, covers = [] } = {}) {
+        if (!this.map || !trafficData?.length) return;
+        if (trafficData !== this._drawnData || heroId !== this._drawnHero) {
+            this._paint(RouteOverlay.build(trafficData, this.config, heroId));
+            this._drawnData = trafficData;
+            this._drawnHero = heroId;
+        }
+        this._fit(paddingTopLeft);
+        this._placeBadges(paddingTopLeft, covers);
+    }
+
+    _placeBadges(paddingTopLeft, covers) {
+        if (!this._bounds) return;
+        const pad = L.point(this.config.map.padding || [20, 20]);
+        const size = this.map.getSize(), at = latLng => this.map.project(latLng, this._homeZoom);
+        const middle = at(this._bounds.getSouthWest()).add(at(this._bounds.getNorthEast())).divideBy(2);
+        const shift = size.add(L.point(paddingTopLeft ?? pad)).subtract(pad).divideBy(2).subtract(middle);
+        const badges = this._badges.map(b => ({ el: b.el, ...at(b.at).add(shift) }));
+        MapControls.placeBadges(badges, { width: size.x, height: size.y }, [...covers, this._zoom.el]);
+    }
+
+    _marker(at, options, icon) {
+        return L.marker(at, { interactive: false, keyboard: false, ...options, icon: L.divIcon({ className: '', ...icon }) }).addTo(this.routeLayer);
+    }
+
+    _paint({ routes, starts, extent }) {
+        this.routeLayer.clearLayers();
+        this._badges = [];
+        const animate = this.config.display?.animations !== false;
+        const line = (latLngs, options) =>
+            L.polyline(latLngs, { lineJoin: 'round', lineCap: 'round', interactive: false, ...options }).addTo(this.routeLayer);
+
+        for (const r of routes) {
+            line(r.line, { color: '#000', weight: r.casingWidth, opacity: 0.75 });
+            line(r.line, { color: r.color, weight: r.width, opacity: 0.95 });
+            for (const s of r.segments) line(s.line, { color: s.color, weight: s.width, opacity: 1, dashArray: s.dash });
+            if (animate) line(r.line, { color: '#fff', weight: 2, dashArray: '2 12', className: `tg-flow tg-flow-${r.colorClass}` });
+            for (const p of r.pins) {
+                this._marker(p.at, { interactive: true }, { iconSize: [12, 12], iconAnchor: [6, 6], html: `<span class="tg-inc" style="background:${p.color}"></span>` })
+                    .bindTooltip(p.label, { direction: 'top' });
+            }
+            const el = MapControls.badge(r.badge, r.colorClass);
+            this._marker(r.badge.at, { zIndexOffset: r.isHero ? 1000 : 0 }, { iconSize: [0, 0], html: el });
+            this._badges[r.isHero ? "unshift" : "push"]({ el, at: r.badge.at });
+        }
+        for (const at of starts) this._marker(at, {}, { iconSize: [10, 10], iconAnchor: [5, 5], html: '<span class="tg-home"></span>' });
+        this._bounds = extent && L.latLngBounds([extent.south, extent.west], [extent.north, extent.east]);
+    }
+
+    _fit(paddingTopLeft) {
+        if (!this._bounds) return;
+        const pad = this.config.map.padding || [20, 20];
+        this._homeZoom = this.map.getBoundsZoom(this._bounds, false, L.point(paddingTopLeft ?? pad).add(L.point(pad)));
+        this._home = paddingTopLeft ? { paddingTopLeft, paddingBottomRight: pad } : { padding: pad };
+        if (this._idle.active) this._updateZoom();
+        else this._fitHome();
     }
 
     _fitHome() {
         if (!this.map || !this._home) return;
-        this._lastTouch = 0;
-        const { bounds, pad, opts } = this._home;
-        this.map.fitBounds(bounds, opts.paddingTopLeft
-            ? { paddingTopLeft: opts.paddingTopLeft, paddingBottomRight: pad }
-            : { padding: pad });
+        this.map.fitBounds(this._bounds, this._home);
         this._updateZoom();
-    }
-
-    destroy() {
-        clearTimeout(this._homeTimer);
-        this._layers?.clear();
-        this._zoom?.el.remove();
-        this._zoom = null;
-        this.map?.remove();
-        this.map = this.tileLayer = this.flowLayer = this.routeLayer = this._layers = this._bounds = this._drawnData = null;
-    }
-
-    static _incidentLabel(inc) {
-        return ColorTheme.incidentLabel(inc);
-    }
-
-    static _esc(text) {
-        return String(text ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-    }
-
-    draw(trafficData, opts = {}) {
-        if (!this.map || !trafficData?.length) return;
-        if (trafficData !== this._drawnData || opts.heroId !== this._drawnHero) {
-            this._bounds = this._buildRoutes(trafficData, opts.heroId);
-            this._drawnData = trafficData;
-            this._drawnHero = opts.heroId;
-        }
-        this._fit(opts);
-    }
-
-    _buildRoutes(trafficData, heroId) {
-        this.routeLayer.clearLayers();
-        const bounds = L.latLngBounds([]), origins = new Map(), next = new Map();
-        const animate = this.config.display?.animations !== false;
-        const markers = this.config.map.showIncidentMarkers !== false;
-        const base = { lineJoin: 'round', lineCap: 'round', interactive: false };
-
-        trafficData.forEach(route => {
-            const latLngs = route.polyline
-                ? route.polyline.map(p => [p.latitude, p.longitude])
-                : this._layers.get(route.id) ?? [];
-            if (!latLngs.length) return;
-            next.set(route.id, latLngs);
-            bounds.extend(latLngs);
-            origins.set(latLngs[0].join(","), latLngs[0]);
-
-            const cls = ColorTheme.getRouteColorClass(route, this.config.thresholds);
-            const color = ColorTheme.getRouteColor(route, this.config.thresholds);
-            const hero = route.id === heroId;
-            L.polyline(latLngs, { ...base, color: '#000', weight: hero ? 12 : 10, opacity: 0.75 }).addTo(this.routeLayer);
-            L.polyline(latLngs, { ...base, color, weight: hero ? 7 : 5, opacity: 0.95 }).addTo(this.routeLayer);
-
-            const pins = [];
-            (route.incidents ?? []).forEach(s => {
-                const seg = latLngs.slice(s.startPointIndex, s.endPointIndex + 1);
-                if (!seg.length) return;
-                const incColor = ColorTheme.getIncidentColor(s.category, s.magnitude);
-                if (seg.length > 1) L.polyline(seg, {
-                    ...base, color: incColor, weight: hero ? 8 : 6, opacity: 1,
-                    dashArray: ColorTheme.incidentDash[s.category] ?? null
-                }).addTo(this.routeLayer);
-                if (markers) pins.push([seg[Math.floor(seg.length / 2)], incColor, s]);
-            });
-
-            if (animate) L.polyline(latLngs, { ...base, color: '#fff', weight: 2, dashArray: '2 12', className: `tg-flow tg-flow-${cls}` }).addTo(this.routeLayer);
-
-            pins.forEach(([pt, incColor, s]) => {
-                L.marker(pt, {
-                    keyboard: false,
-                    icon: L.divIcon({ className: '', iconSize: [12, 12], iconAnchor: [6, 6], html: `<span class="tg-inc" style="background:${incColor}"></span>` })
-                }).bindTooltip(MapRenderer._incidentLabel(s), { direction: 'top' }).addTo(this.routeLayer);
-            });
-
-            L.marker(latLngs[latLngs.length - 1], {
-                interactive: false, keyboard: false, zIndexOffset: hero ? 1000 : 0,
-                icon: L.divIcon({ className: '', iconSize: [0, 0], html: `<span class="tg-badge tg-${cls}">${MapRenderer._esc(route.name)} ${route.currentDuration}′</span>` })
-            }).addTo(this.routeLayer);
-        });
-
-        for (const pt of origins.values()) {
-            L.marker(pt, { interactive: false, keyboard: false, icon: L.divIcon({ className: '', iconSize: [10, 10], iconAnchor: [5, 5], html: '<span class="tg-home"></span>' }) }).addTo(this.routeLayer);
-        }
-        this._layers = next;
-        return bounds;
-    }
-
-    _fit(opts) {
-        const bounds = this._bounds;
-        if (!bounds?.isValid()) return;
-        const pad = this.config.map.padding || [20, 20];
-        this._homeZoom = this.map.getBoundsZoom(bounds, false, L.point(opts.paddingTopLeft ?? pad).add(L.point(pad)));
-        this._home = { bounds, pad, opts };
-        if (this._lastTouch && Date.now() - this._lastTouch < MapRenderer.IDLE_HOME_MS) {
-            this._updateZoom();
-            return;
-        }
-        this._fitHome();
     }
 }

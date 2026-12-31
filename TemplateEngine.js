@@ -1,12 +1,16 @@
 class SparklineEngine {
-    constructor(canvasId, data, config) {
+    constructor(canvasId, data, config, { width, height, density, usual }) {
         this.canvas = typeof canvasId === "string" ? document.getElementById(canvasId) : canvasId;
         if (!this.canvas) return;
         this.ctx = this.canvas.getContext("2d");
         this.config = config;
         this.data = data || { points: [], baseline: null, stdDev: null };
-        this.w = this.canvas.width;
-        this.h = this.canvas.height;
+        this.usual = usual;
+        this.w = width;
+        this.h = height;
+        this.canvas.width = Math.round(width * density);
+        this.canvas.height = Math.round(height * density);
+        this.ctx.scale(this.canvas.width / width, this.canvas.height / height);
     }
 
     render() {
@@ -40,54 +44,32 @@ class SparklineEngine {
         const range = max - min;
         if (!isFinite(range) || range === 0) { this._degenerate(valid[0].value, baseline, true); return; }
 
-        const step = this.w / (valid.length - 1);
+        const showNow = this.config?.sparkline?.showNowIndicator !== false;
+        const step = (this.w - (showNow ? 6 : 0)) / (valid.length - 1);
         const toY = v => chartH - ((v - min) / range * chartH);
         const coords = valid.map((p, i) => ({ x: i * step, y: toY(p.value), ry: refs[i] !== null ? toY(refs[i]) : null, z: p.zScore ?? 0, t: p.timestamp }));
         const hasRef = refs[0] !== null;
 
-        if (hasRef && this.config?.sparkline?.showBaseline !== false) this._baseline(coords, refs[0], hasUsual ? "Usual" : "Avg");
+        if (hasRef && this.config?.sparkline?.showBaseline !== false) this._baseline(coords, hasUsual ? this.usual ?? refs[refs.length - 1] : baseline, hasUsual ? "Usual" : "Avg");
         if (hasRef) this._deltaFill(coords);
         this._trace(coords, stdDev);
-        if (this.config?.sparkline?.showNowIndicator !== false) this._node(coords[coords.length - 1]);
+        if (showNow) this._node(coords[coords.length - 1]);
         if (showAxis) this._xAxisLabels(coords);
         if (this.config?.sparkline?.showIncidents !== false && this.data.incidents?.length) this._incidentMarkers(coords, this.data.incidents);
     }
 
     _incidentMarkers(coords, incidents) {
         this.ctx.save();
+        this.ctx.font = "9px sans-serif";
+        this.ctx.textAlign = "center";
+        this.ctx.textBaseline = "middle";
         incidents.forEach(inc => {
             const pt = coords[inc.pointIndex];
             if (!pt) return;
-            this.ctx.fillStyle = ColorTheme.getIncidentColor(inc.category, inc.magnitude);
-            this._drawIncidentShape(inc.category, pt.x, 5);
+            this.ctx.fillStyle = IncidentCatalog.color(inc);
+            this.ctx.fillText(IncidentCatalog.glyph(inc), Math.min(this.w - 5, Math.max(5, pt.x)), 5);
         });
         this.ctx.restore();
-    }
-
-    _drawIncidentShape(category, x, y) {
-        this.ctx.beginPath();
-        switch (category) {
-            case "ROAD_WORK":
-                this.ctx.moveTo(x, y - 4);
-                this.ctx.lineTo(x + 3, y - 1);
-                this.ctx.lineTo(x, y + 2);
-                this.ctx.lineTo(x - 3, y - 1);
-                this.ctx.closePath();
-                break;
-            case "ROAD_CLOSURE":
-                this.ctx.rect(x - 3, y - 4, 6, 6);
-                break;
-            case "JAM":
-                this.ctx.moveTo(x - 3, y - 4);
-                this.ctx.lineTo(x + 3, y - 4);
-                this.ctx.lineTo(x, y + 2);
-                this.ctx.closePath();
-                break;
-            default:
-                this.ctx.arc(x, y - 1, 2.5, 0, Math.PI * 2);
-                break;
-        }
-        this.ctx.fill();
     }
 
     _xAxisLabels(coords) {
